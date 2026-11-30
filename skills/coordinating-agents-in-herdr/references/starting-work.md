@@ -19,7 +19,7 @@ Task name: the issue ID in the request; otherwise a short kebab-case name you ta
 A session whose `git rev-parse --git-dir` equals `git rev-parse --git-common-dir` is in a main checkout. It does not switch branches or `git pull` there. A request that will edit code, beyond a small edit, goes to a new coordinator in a worktree, unless the user said "work here".
 
 1. Settle project and task name (above). This is usually the only question.
-2. Pick the branch name (section "Branch name") and the label `<ID> <short title>` (see `orientation.md`, "Labels").
+2. Pick the branch name (section "Branch name") and the task part of the label, `<ID> <short title>` (see `orientation.md`, "Labels").
 3. Write the hand-off text to a file in a temp directory outside every checkout. It says: you are the coordinator of project `<project>` in this worktree and must follow the `coordinating-agents-in-herdr` skill; the user's request in their words; the issue ID; what was already read or decided in this session; absolute paths of context files; any in-place small edit to redo. It is not a helper contract: no return address.
 4. Create the worktree, start the coordinator and send the hand-off in one step:
 
@@ -28,9 +28,9 @@ A session whose `git rev-parse --git-dir` equals `git rev-parse --git-common-dir
      --label "<ID> <short title>" --coordinator <id> --handoff-file <file>
    ```
 
-   `--coordinator` takes the issue ID, or the task's short name when there is no issue. `--label` takes the issue ID and short title, or the task's short name; the script adds the `<project> · ` prefix.
-   The script fetches `origin`, bases the branch on `origin/<default branch>`, refuses if the branch exists, labels the workspace and the root pane (`<project> · coordinator`), starts `coord-<id>` with the user's own permission mode and the IDE connection, applies the `coordinator` routing key if there is one, and sends the text.
-   `blocked_at_startup`: a dialog is open (usually folder trust for the new checkout). Do step 5 now, adding which pane waits and why, so the user can answer it there. Arm the background wait from the hint; when it fires, send the hand-off with the command in the hint and confirm with `herdr agent get coord-<id>` that it went `working`. A wait that times out is armed again. Then step 6.
+   `--coordinator` takes the issue ID, or the task's short name when there is no issue. `--label` takes only the task part: the issue ID and short title, or without an issue the branch name without its type prefix. The script adds the `<project> · <repo> · ` prefix, with `<repo>` the name of the repository's main checkout (of `--repo` when given).
+   The script fetches `origin`, bases the branch on `origin/<default branch>`, refuses if the branch exists, labels the workspace and the root pane (`<project> · coordinator`), starts `coord-<id>` with the user's own permission mode and the IDE connection, applies the `coordinator` routing key if there is one, and sends the text. The agent's name is in the result's `coordinator`: a long task name is shortened to fit the sidebar and a name already in use gets a number, so use the returned name, not one you compose.
+   `blocked_at_startup`: a dialog is open (usually folder trust for the new checkout). Do step 5 now, adding which pane waits and why, so the user can answer it there. Arm the background wait from the hint; when it fires, send the hand-off with the command in the hint and confirm with `herdr agent get <coordinator>` that it went `working`. A wait that times out is armed again. Then step 6.
 5. Report in a few lines: workspace (label and id), branch, checkout path, the setup the new checkout needs (section "Setup"), the coordinator's session id, and that the conversation continues in the new workspace. Run `herdr workspace focus <workspace_id>`. If the user says the IDE is not attached to the coordinator, tell them to run `/ide` in its pane.
 6. Stop. This session does not continue the work and does not close its own pane.
 
@@ -44,6 +44,7 @@ python3 "$CREW" worktree-create --project "<project>" --branch <branch> --label 
 
 - **From a main-checkout session with work to do:** that is the hand-off above (`--coordinator`), not a helper.
 - **From a coordinator in its own worktree, work in another repository or branch:** create without `--coordinator`, then start a helper in the result's `root_pane` (`delegating.md`: `helper-start --pane <root_pane>`). Announce it in one line; the user turns this off in their own instructions, not with "work here". The helper never works in the other repository's main checkout, and a pane split pointing there is not a substitute for a worktree. Use the same `<project>`.
+- **`--repo`** is the other repository's root; the label then carries that repository's name.
 - **A worktree for this task already exists** (`branch_exists`): do not recreate. No agent in it: resume its previous helper if your table has one, otherwise start a helper in its root pane.
 - **Only "create the worktree":** create, report and stop. No agent, no issue-tracker changes.
 

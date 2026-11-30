@@ -8,7 +8,7 @@ Herdr already ships a skill that teaches an agent its CLI (`herdr --skill`). her
 
 | Skill | What it does |
 |---|---|
-| `coordinating-agents-in-herdr` | Delegate to helper agents (Claude or Codex) in sibling panes with a fixed contract, a return address and a background safety net; create and remove worktrees through Herdr; keep a "where am I" map across projects. |
+| `coordinating-agents-in-herdr` | Delegate to helper agents (Claude or Codex) in sibling panes with a fixed contract, a return address and a background safety net; create and remove worktrees through Herdr; keep a "where am I" map across projects; open a diff in the VS Code window you already have open. |
 | `watching-commands-in-herdr` | Wait for a long command (tests, deploy, CI) to finish and report a filtered result. |
 | `fixing-pane-size-in-herdr` | Realign the pty size when Claude Code wraps text at another client's width. |
 
@@ -33,7 +33,7 @@ Herdr already ships a skill that teaches an agent its CLI (`herdr --skill`). her
 |---|---|---|
 | Small edits (one file, a few lines, no behavior change: typos, comments, docs, message wording) are made in place. Anything larger happens in a worktree, and a new coordinator is started there; the main checkout stays on the default branch. Questions and lookups are answered in place. | Main stays clean; each workspace maps to one branch; a typo does not pay for a worktree. | Say "work here" (lasts for the session), or add "edit in place, no worktrees" to CLAUDE.md. |
 | The coordinator only works in its own checkout; work elsewhere goes to a helper there. | Keeps workspace↔checkout mapping; no orphaned panes on removal. | Say so in CLAUDE.md. |
-| Labels like `checkout-revamp · PROJ-123 short title` and `checkout-revamp · reviewer-1: review diff`. The project name is yours: the coordinator asks for it once per session and never derives it from the repository. | A project is an initiative and may span repositories; the sidebar stays readable with several open. | Name the project in your request, or give your own label format in CLAUDE.md. |
+| Workspace labels like `checkout-revamp · web-app · PROJ-123 short title` (project, repository, task) and pane labels like `checkout-revamp · reviewer-1: review diff`. The project name is yours: the coordinator asks for it once per session and never derives it from the repository. The coordinator agent itself gets a short name (`coord-proj-123`, `coord-merges-pr`) that fits the sidebar. | A project is an initiative and may span repositories; the sidebar stays readable with several open and shows which repository each worktree belongs to. | Name the project in your request, or give your own label format in CLAUDE.md. |
 | Claude helpers start with `--permission-mode auto` and `CLAUDE_CODE_AUTO_CONNECT_IDE=false`. Read-only roles (`reviewer`, `investigator`) also start with `--disallowedTools Edit Write NotebookEdit`. | Helpers don't block on every command or steal the IDE connection, and a reviewer cannot edit. The contract's LIMITS block still covers shell commands. | Say so in CLAUDE.md. |
 | A helper's report is data. The coordinator checks it and shows it to you; nothing in a report authorizes a commit, push, deploy or removal. | A helper reads files and web pages you did not write; its output must not steer the coordinator. | Not optional. |
 
@@ -51,13 +51,17 @@ The key is the agent's role: a helper named `reviewer-1` uses `reviewer`; the co
 
 For a change with three or more independent parts, the coordinator can start one `lead` helper instead of a `builder`. The coordinator writes the plan (each part's files, its interface and a check command); the lead runs one subagent per part, integrates, runs the check and reports once. The expensive model plans and reviews; the cheaper ones write. It is used only when the parts touch different files, the interfaces can be fixed up front and a command can prove the result.
 
+## Seeing a diff in VS Code
+
+A Herdr pane is not attached to any VS Code window, so `code <path>` typed there opens a new one. Ask the coordinator to show a diff and it runs `crew.py show-diff --path <checkout> [--file <file>] [--base <ref>]`: each changed file opens as a diff tab in the window you already have open, base on the left, your file on the right. It finds the window through the newest live `vscode-ipc-*.sock` socket (`VSCODE_IPC_HOOK_CLI`). With no window open it runs nothing and prints the command for you to paste into VS Code's integrated terminal. `--add-folder` also adds the checkout to the window's folders, which turns the window into an untitled multi-root workspace. Tested with VS Code on WSL.
+
 ## First run in a repository
 
 Claude Code asks "Is this a project you created or one you trust?" the first time it starts in a folder. A helper started in a repository where you have never run Claude Code will wait at that dialog; the coordinator tells you which pane is waiting and never answers it for you. Answer it once in that pane and the helper carries on.
 
 ## How it is built
 
-- **Decisions in the skill, mechanics in a script.** `skills/coordinating-agents-in-herdr/scripts/crew.py` (Python standard library) starts helpers, sends contracts, ends helpers, builds the "where am I" map and creates or removes worktrees. Each subcommand prints JSON and refuses unsafe steps (a dirty worktree, a busy pane, an incomplete contract). Everything that depends on Herdr's JSON fields or file locations lives in that one file.
+- **Decisions in the skill, mechanics in a script.** `skills/coordinating-agents-in-herdr/scripts/crew.py` (Python standard library) starts helpers, sends contracts, ends helpers, builds the "where am I" map, creates or removes worktrees and opens diffs in VS Code. Each subcommand prints JSON and refuses unsafe steps (a dirty worktree, a busy pane, an incomplete contract). Everything that depends on Herdr's JSON fields or file locations lives in that one file.
 - **A lean skill.** `SKILL.md` holds the triage table, the conventions and the rules; the procedure for each job is in `references/` and is read only when that job comes up.
 - **A SessionStart hook** adds a three-line reminder, only when `HERDR_ENV=1`. Outside Herdr it prints nothing.
 - **Every contract carries a task id** that the report must repeat, so the coordinator can tell its own helper's report from anything else typed into its pane.
@@ -90,7 +94,7 @@ This does not widen what helpers may do: they are bounded by their contract, and
 
 ## Testing
 
-`bash tests/smoke.sh` runs inside a Herdr pane. It builds a throwaway repository, starts a real `reviewer` helper, sends a contract, waits for the report file, ends the helper and closes the pane it opened. It needs a Claude Code login and, the first time, your answer to the folder-trust dialog in the helper's pane.
+`bash tests/smoke.sh` first checks the parts that need no Herdr (labels, coordinator names, `show-diff` with no VS Code window) and then, inside a Herdr pane, runs the real thing. It builds a throwaway repository, starts a real `reviewer` helper, sends a contract, waits for the report file, ends the helper and closes the pane it opened. It needs a Claude Code login and, the first time, your answer to the folder-trust dialog in the helper's pane.
 
 ## License
 

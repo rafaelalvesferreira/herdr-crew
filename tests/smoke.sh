@@ -1,11 +1,73 @@
 #!/usr/bin/env bash
-# Real end-to-end check of crew.py inside Herdr. Usage: bash tests/smoke.sh
+# Checks of crew.py. Usage: bash tests/smoke.sh
+# First the parts that need no Herdr; then, inside Herdr, a real end-to-end run:
 # Starts one reviewer helper in a throwaway repository, sends a contract whose RETURN
 # writes the report file, waits for it, ends the helper and closes the pane it opened.
 set -euo pipefail
-[ "${HERDR_ENV:-}" = 1 ] || { echo "SKIP: not inside Herdr (HERDR_ENV != 1)"; exit 0; }
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CREW="$ROOT/skills/coordinating-agents-in-herdr/scripts/crew.py"
+export PYTHONDONTWRITEBYTECODE=1
+
+printf '\n== offline: labels, coordinator names, show-diff without a VS Code window\n'
+python3 - "$CREW" <<'PY'
+import json, os, shutil, socket, subprocess, sys, tempfile
+from pathlib import Path
+crew_py = sys.argv[1]
+sys.path.insert(0, os.path.dirname(crew_py))
+import crew
+
+def eq(got, want):
+    assert got == want, f"got {got!r}, want {want!r}"
+
+eq(crew.workspace_label("proj", "/code/web-app", "DAT-1 short title"), "proj · web-app · DAT-1 short title")
+eq(crew.workspace_label("proj", "/code/web-app", "proj · web-app · fix-x"), "proj · web-app · fix-x")
+eq(crew.workspace_label("proj", "/code/web-app", "proj · fix-x"), "proj · web-app · fix-x")
+eq(crew.coordinator_name("DAT-1234"), "coord-dat-1234")
+eq(crew.coordinator_name("PLATFORM-123456"), "coord-platform-123456")   # an issue id is never cut
+eq(crew.coordinator_name("corrigir-merges-pr"), "coord-merges-pr")
+eq(crew.coordinator_name("corrigir-merges-pr", {"coord-merges-pr"}), "coord-merges-pr-2")
+eq(crew.coordinator_name("corrigir-merges-pr", {"coord-merges-pr", "coord-merges-pr-2"}), "coord-merges-pr-3")
+for task in ("fix-login-redirect", "internationalization", "workspace-labels-and-vscode-diff"):
+    assert len(crew.coordinator_name(task)) <= 18, crew.coordinator_name(task)
+
+tmp = Path(tempfile.mkdtemp(prefix="crew-offline-"))
+repo, run = tmp / "repo", tmp / "run"
+repo.mkdir(); run.mkdir()
+def git(*a):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=smoke", "-c", "user.email=smoke@example.invalid", *a],
+                   check=True, capture_output=True)
+git("init", "-q", "-b", "main")
+(repo / "a.py").write_text("x = 1\n")
+git("add", "."); git("commit", "-qm", "init"); git("branch", "base")
+(repo / "a.py").write_text("x = 2\n")
+(repo / "new.py").write_text("y = 1\n")
+stale = socket.socket(socket.AF_UNIX); stale.bind(str(run / "vscode-ipc-stale.sock")); stale.close()  # a closed window
+
+def show(*args):
+    env = {k: v for k, v in os.environ.items() if k != "VSCODE_IPC_HOOK_CLI"}
+    env.update(XDG_RUNTIME_DIR=str(run), TMPDIR=str(tmp))
+    p = subprocess.run([sys.executable, crew_py, "show-diff", "--path", str(repo), "--base", "base", *args],
+                       capture_output=True, text=True, env=env)
+    return json.loads(p.stdout)
+
+d = show()
+assert d["ok"] and d["opened"] is False, d            # a stale socket is not a window: nothing runs
+eq({f["file"]: f["status"] for f in d["files"]}, {"a.py": "modified", "new.py": "added"})
+by = {f["file"]: f for f in d["files"]}
+eq(Path(by["a.py"]["base_file"]).read_text(), "x = 1\n")
+eq(Path(by["new.py"]["base_file"]).read_text(), "")   # new on the branch: empty base
+assert not by["a.py"]["base_file"].startswith(str(repo)), "the base copy must stay outside the checkout"
+assert by["a.py"]["command"].startswith("code -r -d ") and by["a.py"]["command"].endswith(str(repo / "a.py"))
+eq([f["file"] for f in show("--file", "a.py")["files"]], ["a.py"])
+eq(show("--file", "/etc/hostname")["error"], "file_outside_checkout")
+eq(show("--file", "missing.py")["error"], "no_such_file")
+eq(subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout,
+   " M a.py\n?? new.py\n")                            # show-diff wrote nothing into the checkout
+shutil.rmtree(tmp, ignore_errors=True)
+print("offline checks passed")
+PY
+
+[ "${HERDR_ENV:-}" = 1 ] || { echo "SKIP: not inside Herdr (HERDR_ENV != 1)"; exit 0; }
 PROJECT="crew-smoke-$$"
 REPO="${CREW_SMOKE_REPO:-$HOME/.herdr-crew-smoke-repo}"
 j() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get(sys.argv[1], ""))' "$1"; }
@@ -128,6 +190,9 @@ BR="chore/smoke-$$"
 OUT="$(python3 "$CREW" worktree-create --project "$PROJECT" --branch "$BR" --label "smoke $$")"
 WT="$(echo "$OUT" | j checkout)"; WTWS="$(echo "$OUT" | j workspace_id)"
 [ -d "$WT" ] && [ -n "$WTWS" ] || { echo "$OUT"; echo "FAIL: worktree-create"; exit 1; }
+WANT="$PROJECT · $(basename "$REPO") · smoke $$"
+[ "$(echo "$OUT" | j label)" = "$WANT" ] || { echo "$OUT"; echo "FAIL: workspace label"; exit 1; }
+herdr workspace list | python3 -c 'import json,sys; sys.exit(0 if sys.argv[1] in [w.get("label") for w in json.load(sys.stdin)["result"]["workspaces"]] else 1)' "$WANT" || { echo "FAIL: label not on the workspace"; exit 1; }
 { python3 "$CREW" worktree-create --project "$PROJECT" --branch "$BR" --label x || true; } | j error | grep -qx branch_exists
 touch "$WT/untracked.txt"
 { python3 "$CREW" worktree-remove --path "$WT" --execute || true; } | j error | grep -qx dirty_worktree

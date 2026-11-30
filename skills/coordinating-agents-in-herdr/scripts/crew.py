@@ -10,6 +10,7 @@ read "error" and "hint". Standard library only.
   crew.py map
   crew.py worktree-create --project P --branch B --label "ID short title" [--repo PATH] [--coordinator ID --handoff-file F]
   crew.py worktree-remove --path CHECKOUT [--execute]
+  crew.py show-diff --path CHECKOUT [--file F ...] [--base REF] [--add-folder]
   crew.py routing --role R
   crew.py state-dir --project P
 """
@@ -18,8 +19,10 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -29,6 +32,9 @@ READ_ONLY_ROLES = {"reviewer", "investigator"}
 READ_ONLY_DISALLOWED = ["Edit", "Write", "NotebookEdit"]
 SESSION_FILE = Path.home() / ".config" / "herdr" / "session.json"
 PLACEHOLDER = "<FILL"
+COORD_SLUG_MAX = 12  # "coord-" + 12 = 18 characters, what the Herdr sidebar shows before it truncates
+ISSUE_ID_RE = re.compile(r"^[a-z][a-z0-9]*-\d+$")
+MAX_DIFF_FILES = 12
 
 CONTRACT_TEMPLATE = """ROLE: <FILL: one line, what the helper is>
 CONTEXT: <FILL: repo, branch, checkout path, what another agent is editing at the same time>
@@ -611,6 +617,29 @@ def find_key(obj, key):
     return None
 
 
+def workspace_label(project, repo, task):
+    """`<project> · <repo> · <task>`; a prefix the caller already wrote is not repeated."""
+    name = Path(repo).name
+    for prefix in (f"{project} · ", f"{name} · "):
+        if task.startswith(prefix):
+            task = task[len(prefix):]
+    return f"{project} · {name} · {task}"
+
+
+def coordinator_name(task, live=()):
+    """`coord-<id>` that fits the sidebar: an issue id whole, a longer slug cut to its last one or two words."""
+    s = slug(task)
+    if len(s) > COORD_SLUG_MAX and not ISSUE_ID_RE.match(s):
+        words = [w for w in re.split(r"[-._]+", s) if w]
+        two = "-".join(words[-2:])
+        s = two if len(two) <= COORD_SLUG_MAX else words[-1][:COORD_SLUG_MAX]
+    base, n = "coord-" + s, 2
+    name = base
+    while name in live:  # agent names are unique across the whole Herdr server
+        name, n = f"{base}-{n}", n + 1
+    return name
+
+
 def cmd_worktree_create(a):
     warn = preflight()
     if a.repo and not Path(a.repo).expanduser().is_dir():
@@ -638,7 +667,7 @@ def cmd_worktree_create(a):
     if exists or listed or remote_exists:
         fail("branch_exists", "Stop and report; do not overwrite. An existing worktree for this task is reused, "
              "not recreated.", branch=a.branch, worktree=listed[0] if listed else None)
-    label = a.label if a.label.startswith(f"{a.project} · ") else f"{a.project} · {a.label}"
+    label = workspace_label(a.project, repo, a.label)
     ok, res = herdr("worktree", "create", "--cwd", repo, "--branch", a.branch, "--base", base,
                     "--label", label, "--no-focus")
     if not ok:
@@ -651,7 +680,7 @@ def cmd_worktree_create(a):
     if not a.coordinator:
         out({"ok": True, **base_out, "next": "Report path, branch, label and the setup the new checkout needs. "
              "Work to do there: `crew.py helper-start --pane " + str(root_pane) + "`."})
-    name = "coord-" + slug(a.coordinator)
+    name = coordinator_name(a.coordinator, {x.get("name") for x in agents()})
     session_id = str(uuid.uuid4())
     model, routing_file = routing_model("coordinator")
     herdr("pane", "rename", root_pane, f"{a.project} · coordinator")
@@ -674,6 +703,126 @@ def cmd_worktree_create(a):
         sent = True
     out({"ok": True, **co, "handoff_sent": sent,
          "next": f"Report workspace, branch, checkout, setup and session id; `herdr workspace focus {ws}`; then stop."})
+
+
+# ------------------------------------------------------------------- show-diff
+def vscode_windows():
+    """IPC sockets of open VS Code windows, newest first. A closed window leaves its socket file behind."""
+    dirs = {os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", tempfile.gettempdir()}
+    found = {str(f) for d in dirs for f in Path(d).glob("vscode-ipc-*.sock")}
+    own = os.environ.get("VSCODE_IPC_HOOK_CLI")
+    if own:
+        found.add(own)
+
+    def mtime(f):
+        try:
+            return os.stat(f).st_mtime
+        except OSError:
+            return 0
+
+    live = []
+    for f in sorted(found, key=mtime, reverse=True):
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(0.5)
+        try:
+            c.connect(f)
+            live.append(f)
+        except OSError:
+            pass
+        finally:
+            c.close()
+    if own in live:  # this pane was opened from a VS Code terminal: that is the user's window
+        live.remove(own)
+        live.insert(0, own)
+    return live
+
+
+def cmd_show_diff(a):
+    path = checkout_root(str(Path(a.path).expanduser().resolve())) if Path(a.path).expanduser().is_dir() else None
+    if not path:
+        fail("not_a_checkout", f"{a.path} is not a directory inside a git checkout.")
+    base = a.base or sh(["git", "-C", path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])[1] or "origin/main"
+    code, commit, _ = sh(["git", "-C", path, "merge-base", base, "HEAD"])  # what the branch changed, not what the base gained
+    if code != 0:
+        code, commit, _ = sh(["git", "-C", path, "rev-parse", "--verify", "--quiet", base + "^{commit}"])
+    if code != 0 or not commit:
+        fail("no_such_base", f"`{base}` is not a commit in {path}. Pass --base <ref>.")
+
+    if a.file:
+        files = []
+        for f in a.file:
+            full = Path(f).expanduser() if os.path.isabs(os.path.expanduser(f)) else Path(path) / f
+            try:
+                files.append(str(full.resolve().relative_to(path)))
+            except ValueError:
+                fail("file_outside_checkout", f"{f} is not inside {path}.")
+    else:
+        _, changed, _ = sh(["git", "-C", path, "diff", "--name-only", commit])
+        _, untracked, _ = sh(["git", "-C", path, "ls-files", "--others", "--exclude-standard"])
+        files = sorted(set(changed.splitlines()) | set(untracked.splitlines()))
+        if not files:
+            out({"ok": True, "opened": False, "checkout": path, "base": base, "base_commit": commit, "files": [],
+                 "next": f"Nothing differs from {base}. Tell the user."})
+        if len(files) > MAX_DIFF_FILES:
+            fail("too_many_files", f"{len(files)} files differ from {base}. Ask the user which ones to open and "
+                 "pass each with --file.", files=files)
+
+    tmp = Path(tempfile.mkdtemp(prefix="herdr-crew-diff-"))  # outside every checkout
+    items = []
+    for i, f in enumerate(files):
+        p = subprocess.run(["git", "-C", path, "show", f"{commit}:{f}"], capture_output=True)
+        in_base, current = p.returncode == 0, Path(path) / f
+        if not in_base and not current.is_file():
+            fail("no_such_file", f"{f} exists neither in {path} nor in {base}.")
+        stem, suffix = Path(f).stem, Path(f).suffix
+        side = tmp / str(i)
+        side.mkdir()
+        left = side / f"{stem}.{slug(base)}{suffix}"
+        left.write_bytes(p.stdout if in_base else b"")
+        left.chmod(0o444)  # the base side is a copy: an edit there would be lost
+        right = current
+        if not current.is_file():  # deleted on the branch: an empty side to compare against
+            right = side / f"{stem}.deleted{suffix}"
+            right.write_bytes(b"")
+            right.chmod(0o444)
+        items.append({"file": f, "status": "modified" if in_base and current.is_file() else
+                      ("added" if current.is_file() else "deleted"),
+                      "base_file": str(left), "argv": ["code", "-r", "-d", str(left), str(right)]})
+
+    def line(argv):
+        return " ".join(json.dumps(x) if re.search(r"[^\w@%+=:,./-]", x) else x for x in argv)
+
+    add = ["code", "-r", "--add", path] if a.add_folder else None
+    windows = vscode_windows()
+    res = {"checkout": path, "base": base, "base_commit": commit,
+           "files": [{**{k: v for k, v in it.items() if k != "argv"}, "command": line(it["argv"])} for it in items],
+           "add_folder_command": line(add) if add else None}
+    reason = None if windows else "no open VS Code window was found"
+    if windows and not shutil.which("code"):
+        reason = "`code` is not on PATH in this pane"
+    if reason:
+        out({"ok": True, "opened": False, "reason": reason, **res,
+             "next": "Nothing was opened. Give the user the commands in `files` to paste into the integrated "
+                     "terminal of the VS Code window they want. Do not suggest plain `code <path>`: it opens a "
+                     "new window."})
+    env = {**os.environ, "VSCODE_IPC_HOOK_CLI": windows[0]}
+    failed = []
+    for argv in ([add] if add else []) + [it["argv"] for it in items]:
+        try:
+            p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
+            if p.returncode != 0:
+                failed.append({"command": line(argv), "stderr": p.stderr.strip()[-300:]})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            failed.append({"command": line(argv), "stderr": repr(e)[:300]})
+    if failed:
+        fail("code_failed", "VS Code refused some commands. Give the user the commands in `files` to paste into "
+             "the integrated terminal of their window.", failed=failed, window_socket=windows[0], **res)
+    out({"ok": True, "opened": True, "window_socket": windows[0], "open_windows": len(windows), **res,
+         "next": "Tell the user each diff is a tab in their open VS Code window: base on the left (read-only "
+                 "copy), the checkout's file on the right."
+                 + (" More than one window is open and the newest was used; if it is the wrong one, give the "
+                    "user the commands in `files` to paste into the right window's terminal."
+                    if len(windows) > 1 else "")})
 
 
 def cmd_routing(a):
@@ -716,9 +865,17 @@ def main():
     s.add_argument("--branch", required=True)
     s.add_argument("--label", required=True)
     s.add_argument("--repo")
-    s.add_argument("--coordinator", help="issue id or short name; starts coord-<id> in the root pane")
+    s.add_argument("--coordinator", help="issue id or short name; starts coord-<id> (shortened to fit the "
+                   "sidebar, numbered when the name is taken) in the root pane")
     s.add_argument("--handoff-file")
     s.set_defaults(fn=cmd_worktree_create)
+    s = sub.add_parser("show-diff")
+    s.add_argument("--path", required=True, help="the checkout whose changes are shown")
+    s.add_argument("--file", action="append", help="repeatable; default: every file that differs from the base")
+    s.add_argument("--base", help="default: origin's default branch")
+    s.add_argument("--add-folder", action="store_true",
+                   help="also add the checkout as a folder of the window (turns it into an untitled multi-root workspace)")
+    s.set_defaults(fn=cmd_show_diff)
     s = sub.add_parser("routing")
     s.add_argument("--role", required=True)
     s.set_defaults(fn=cmd_routing)

@@ -37,6 +37,7 @@ python3 "$CREW" <subcommand>
 | "Create a worktree", "isolate this in a branch" | `herdr worktree create` through the script. | `references/starting-work.md` |
 | "Remove the worktree" | Script checks, then removes. | `references/removing-worktrees.md` |
 | "Where am I", "what's open" | `python3 "$CREW" map`, shown as a table. | `references/orientation.md` |
+| "Show me the diff", "open it in VS Code" | `python3 "$CREW" show-diff --path <checkout>`. Never plain `code <path>`: it opens a new window. | `references/orientation.md`, "Showing a diff to the user" |
 | A message starting with `<from: name task: id>` arrived | It is a helper's report. | `references/delegating.md`, "On receiving the report" |
 
 **Small edit** means all three hold: one file, a few lines, no change in behavior (a typo, a comment, documentation, the wording of a message). A change to a value, to logic or to an identifier's name is not small, even on one line. Show the change in one line; do not commit, push or switch branches unless asked. If a follow-up takes it past any of the three, stop and treat the whole thing as "any other code edit": leave the in-place edit as it is, carry it in the hand-off text so it is redone in the worktree, and tell the user it is still uncommitted here for them to keep or discard. The exception covers only the checkout you are in, and not while a helper is editing it.
@@ -52,7 +53,7 @@ Defaults. The user's own instructions (CLAUDE.md, AGENTS.md, or what they say in
 | Code edits beyond a small edit happen in a worktree. The main checkout stays on the default branch. | No work in progress piles up in the main checkout and the editor/IDE stays attached to it. |
 | One coordinator per project, in the worktree's root pane. | Each workspace maps to one checkout, so the sidebar shows which branch you are looking at. |
 | The coordinator works only in its own workspace's checkout. Work elsewhere is done by a helper there. | Keeps the workspace↔checkout mapping; no orphaned panes when a worktree is removed. |
-| Workspaces and helper panes are labeled `<project> · …`. The project name is the user's: ask for it, never invent it. | The project is the user's initiative, not the repository; with several open, `PROJ-123` alone says nothing. |
+| Workspaces and helper panes are labeled `<project> · …`; a worktree workspace is `<project> · <repo> · <task>`. The project name is the user's: ask for it, never invent it. | The project is the user's initiative, not the repository, and may span several; with several open, `PROJ-123` alone says nothing. |
 | Helpers start in auto permission mode, without IDE auto-connect; read-only roles cannot use the edit tools. | A helper must not block on every command, steal the IDE, or edit when it was asked to read. |
 
 **Announce a convention the first time it changes something.** One line, with how to turn it off: "Opening a worktree so main stays clean. Say 'work here' or set this in CLAUDE.md to turn it off." Put it in the same message as any question the step needs.

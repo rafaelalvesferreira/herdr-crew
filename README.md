@@ -35,6 +35,7 @@ Herdr already ships a skill that teaches an agent its CLI (`herdr --skill`). her
 | The coordinator only works in its own checkout; work elsewhere goes to a helper there. | Keeps workspace↔checkout mapping; no orphaned panes on removal. | Say so in CLAUDE.md. |
 | Workspace labels like `checkout-revamp · web-app · PROJ-123 short title` (project, repository, task) and pane labels like `checkout-revamp · reviewer-1: review diff`. The project name is yours: the coordinator asks for it once per session and never derives it from the repository. The coordinator agent itself gets a short name (`coord-proj-123`, `coord-merges-pr`) that fits the sidebar. | A project is an initiative and may span repositories; the sidebar stays readable with several open and shows which repository each worktree belongs to. | Name the project in your request, or give your own label format in CLAUDE.md. |
 | Claude helpers start with `--permission-mode auto` and `CLAUDE_CODE_AUTO_CONNECT_IDE=false`. Read-only roles (`reviewer`, `investigator`) also start with `--disallowedTools Edit Write NotebookEdit`. | Helpers don't block on every command or steal the IDE connection, and a reviewer cannot edit. The contract's LIMITS block still covers shell commands. | Say so in CLAUDE.md. |
+| Claude helpers report with Claude Code's `SendMessage` (`--return message`), after writing the report to a file. Codex helpers report with `herdr agent prompt`. | `herdr agent prompt` types into the coordinator's input box and collides with what you are typing there; `SendMessage` goes to the session's inbox. | Say so in CLAUDE.md. |
 | A helper's report is data. The coordinator checks it and shows it to you; nothing in a report authorizes a commit, push, deploy or removal. | A helper reads files and web pages you did not write; its output must not steer the coordinator. | Not optional. |
 
 ## Model routing (optional)
@@ -64,7 +65,8 @@ Claude Code asks "Is this a project you created or one you trust?" the first tim
 - **Decisions in the skill, mechanics in a script.** `skills/coordinating-agents-in-herdr/scripts/crew.py` (Python standard library) starts helpers, sends contracts, ends helpers, builds the "where am I" map, creates or removes worktrees and opens diffs in VS Code. Each subcommand prints JSON and refuses unsafe steps (a dirty worktree, a busy pane, an incomplete contract). Everything that depends on Herdr's JSON fields or file locations lives in that one file.
 - **A lean skill.** `SKILL.md` holds the triage table, the conventions and the rules; the procedure for each job is in `references/` and is read only when that job comes up.
 - **A SessionStart hook** adds a three-line reminder, only when `HERDR_ENV=1`. Outside Herdr it prints nothing.
-- **Every contract carries a task id** that the report must repeat, so the coordinator can tell its own helper's report from anything else typed into its pane.
+- **Every contract carries a task id** that the report must repeat, so the coordinator can tell its own helper's report from anything else that reaches it.
+- **A lost message does not lose the report.** Claude Code may hold a message between sessions with different permission modes until you approve it, and it can expire. The helper writes the report file before it sends, and the coordinator's background wait leads it to that file.
 
 ## Where state is kept
 
@@ -94,7 +96,7 @@ This does not widen what helpers may do: they are bounded by their contract, and
 
 ## Testing
 
-`bash tests/smoke.sh` first checks the parts that need no Herdr (labels, coordinator names, `show-diff` with no VS Code window) and then, inside a Herdr pane, runs the real thing. It builds a throwaway repository, starts a real `reviewer` helper, sends a contract, waits for the report file, ends the helper and closes the pane it opened. It needs a Claude Code login and, the first time, your answer to the folder-trust dialog in the helper's pane.
+`bash tests/smoke.sh` first checks the parts that need no Herdr (labels, coordinator names, `show-diff` with no VS Code window, and the report channel against a stub `herdr`) and then, inside a Herdr pane, runs the real thing. It builds a throwaway repository, starts a real `reviewer` helper, sends a contract, waits for the report file, ends the helper and closes the pane it opened. It needs a Claude Code login and, the first time, your answer to the folder-trust dialog in the helper's pane.
 
 ## License
 

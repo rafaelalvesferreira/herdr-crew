@@ -5,6 +5,7 @@ Every subcommand prints one JSON object on stdout. "ok": false means stop and
 read "error" and "hint". Standard library only.
 
   crew.py helper-start --project P --role R --task "few words" [--pane ID] [--resume SID] [--kind claude|codex]
+                       [--return prompt|file|message] [--return-to "SESSION NAME [REF]"]
   crew.py send --project P --name N [--message "follow-up text"]
   crew.py end --project P --name N
   crew.py map
@@ -67,6 +68,20 @@ RETURN_FILE = """RETURN: when done, write the result with a shell redirect to {r
   starting with the line <from: {name} task: {task_id}> <one-line status>
   and then print the line END-{name}. Do not run herdr agent prompt.
 """
+
+RETURN_MESSAGE = """RETURN: when done, in this order:
+  1. Write the full result with a shell redirect to {report}, replacing what is there,
+     starting with the line <from: {name} task: {task_id}> <one-line status>
+  2. If SendMessage or ListAgents is not loaded, run ToolSearch with "select:SendMessage,ListAgents".
+  3. In ListAgents, find the coordinator:
+{address_line}
+     The [ref] decides: the name may have changed. Address it as ListAgents shows it now.
+  4. Call SendMessage once, to that session: the same first line, then the result. Result longer than
+     40 lines: the first line, then only the path of the report file.
+     Not listed, refused, held or failed: do not retry and use no other channel. The file is the report.
+  5. Then print the line END-{name}. Do not run herdr agent prompt.
+"""
+ADDRESS_LINE = '     session "{return_to}"'
 
 
 def out(obj, code=0):
@@ -182,7 +197,8 @@ def return_address():
     me = next((p for p in panes() if p["pane_id"] == pane), {})
     if not me.get("agent"):
         fail("return_pane_is_a_shell", "Herdr sees no agent in this pane, so a report prompted here would be "
-             "typed into a shell. Run from the coordinator's own pane, or pass --return file.")
+             "typed into a shell. Run from the coordinator's own pane, or pass --return message with "
+             "--return-to (Claude helper), or --return file.")
     return pane
 
 
@@ -233,8 +249,48 @@ def read_screen(target, lines=30):
     return "\n".join(l for l in so.splitlines() if l.strip())[-1500:]
 
 
+def check_return_args(a):
+    """Refuse a bad --return / --return-to pair. Needs neither Herdr nor the helper table."""
+    if a.return_mode == "message":
+        if not (a.return_to or "").strip():
+            fail("missing_return_to", "--return message needs --return-to \"<session name [ref]>\": your own session, "
+                 "from the first line of ListAgents.")
+        if a.kind != "claude":
+            fail("message_needs_claude", "Only a Claude helper has SendMessage. Use --return prompt for Codex.")
+    elif a.return_to is not None and not a.resume:
+        fail("return_to_without_message", "--return-to only goes with --return message.")
+    if a.return_to is not None:
+        a.return_to = a.return_to.strip()
+        if not a.return_to or not a.return_to.isprintable():
+            fail("bad_return_to", "--return-to must be one non-empty line: the session name and [ref] as ListAgents "
+                 "shows them.")
+
+
+def readdress(contract, old, new):
+    """The contract's text with the coordinator's address replaced in its RETURN block."""
+    text = contract.read_text() if contract.exists() else ""
+    head, sep, block = text.rpartition("\nRETURN:")
+    old_line = ADDRESS_LINE.format(return_to=old) + "\n"
+    if not sep or block.count(old_line) != 1:
+        fail("contract_altered", f"{contract} has no generated RETURN block with the address `{old}`, so it cannot be "
+             "updated. Start a new helper for the follow-up.")
+    return head + sep + block.replace(old_line, ADDRESS_LINE.format(return_to=new) + "\n")
+
+
+def report_arrival(h, name, report):
+    """How the coordinator learns that this helper is done, by return mode."""
+    tag = f"`<from: {name} task: {h['task_id']}>`"
+    if h["return"] == "file":
+        return f"The report is only written to {report}, starting with {tag}; no message arrives."
+    if h["return"] == "message":
+        return (f"The report arrives as a message with {tag}, usually as the first line inside a <cross-session-message> "
+                f"wrapper. If the wait fires and no message came, read {report}: it is written first.")
+    return f"The report arrives as a message starting with {tag}."
+
+
 # ---------------------------------------------------------------- helper-start
 def cmd_helper_start(a):
+    check_return_args(a)
     warn = preflight()
     if not a.resume and not (a.role and a.task):
         fail("missing_arguments", "--role and --task are required unless --resume is given.")
@@ -273,7 +329,19 @@ def cmd_helper_start(a):
     if role == "lead" and a.kind != "claude":
         fail("lead_needs_claude", "Only a Claude helper can be a lead.")
     task_id = helpers[name]["task_id"] if a.resume else "t-" + uuid.uuid4().hex[:6]
-    ret = helpers[name]["return"] if a.resume else ("file" if a.return_mode == "file" else return_address())
+    contract = d / "contracts" / f"{name}.md"
+    report = d / "reports" / f"{name}.md"
+    new_contract = None
+    if a.resume:
+        ret, return_to = helpers[name]["return"], helpers[name].get("return_to")
+        if a.return_to:
+            if ret != "message":
+                fail("return_to_without_message", f"{name} was started with another --return mode, which a resume keeps. "
+                     "Resume it without --return and --return-to, or start a new helper.")
+            new_contract, return_to = readdress(contract, return_to, a.return_to), a.return_to
+    else:
+        ret = return_address() if a.return_mode == "prompt" else a.return_mode
+        return_to = a.return_to
     top = helpers[name].get("cwd") if a.resume else checkout_root()
     helper_label = re.compile(rf"^{re.escape(a.project)} · [a-z]+-\d+: ")
 
@@ -330,25 +398,25 @@ def cmd_helper_start(a):
     start = ["agent", "start", name, "--kind", a.kind, "--pane", pane_id]
     ok, res = herdr(*(start + (["--"] + args if args else [])))
 
-    contract = d / "contracts" / f"{name}.md"
-    report = d / "reports" / f"{name}.md"
     if not a.resume:
         limits_first = ("do not edit files" if role in READ_ONLY_ROLES else
                         "<FILL: `do not edit files` for a run-only task, or `edit only inside` plus the worktree path>")
-        block = (RETURN_FILE if ret == "file" else RETURN_PROMPT).format(
-            name=name, ret=ret, task_id=task_id, report=report)
+        block = {"file": RETURN_FILE, "message": RETURN_MESSAGE}.get(ret, RETURN_PROMPT).format(
+            name=name, ret=ret, task_id=task_id, report=report, address_line=ADDRESS_LINE.format(return_to=return_to))
         contract.write_text(CONTRACT_TEMPLATE.format(
             name=name, limits_first=limits_first, return_block=block,
             plan_block=PLAN_BLOCK.format(rule=LEAD_RULE) if role == "lead" else ""))
+    elif new_contract:
+        contract.write_text(new_contract)
     helpers[name] = {**helpers.get(name, {}), "pane_id": pane_id, "label": label, "kind": a.kind,
                      "session_id": session_id if a.kind == "claude" else "-", "model": model, "subagent_model": sub_model, "cwd": top,
-                     "task_id": task_id, "return": ret, "received": False, "ended": False}
+                     "task_id": task_id, "return": ret, "return_to": return_to, "received": False, "ended": False}
     save_helpers(d, helpers)
 
     base = {"name": name, "pane_id": pane_id, "label": label, "session_id": helpers[name]["session_id"],
             "model": model or "default", "subagent_model": (sub_model or "same as the lead") if role == "lead" else None,
             "routing_file": routing_file, "reused_pane": reused,
-            "task_id": task_id, "return": ret, "contract_file": str(contract), "report_file": str(report),
+            "task_id": task_id, "return": ret, "return_to": return_to, "contract_file": str(contract), "report_file": str(report),
             "state_dir": str(d), "warning": warn}
     if not ok:
         code = res.get("code") if isinstance(res, dict) else None
@@ -391,7 +459,12 @@ def cmd_send(a):
             fail("contract_incomplete", f"{f} has no RETURN block to reuse.")
         text = a.message.strip() + "\n" + text[i:]
     needles = [f"END-{a.name}", f"<from: {a.name} task: {h['task_id']}>"]
-    needles.append("Do not run herdr agent prompt" if h["return"] == "file" else f"herdr agent prompt {h['return']} ")
+    if h["return"] in ("file", "message"):
+        needles.append("Do not run herdr agent prompt")
+    else:
+        needles.append(f"herdr agent prompt {h['return']} ")
+    if h["return"] == "message":
+        needles += ["Call SendMessage once", ADDRESS_LINE.format(return_to=h.get("return_to")).strip()]
     for needle in needles:
         if needle not in text:
             fail("contract_altered", f"The contract must keep `{needle}` exactly as generated.")
@@ -411,7 +484,7 @@ def cmd_send(a):
     status = (st.get("agent") or st).get("agent_status") if ok else None
     out({"ok": True, "name": a.name, "status": status, "task_id": h["task_id"],
          "next": f"Run `herdr agent wait {a.name} --timeout 900000` as a background command, then go back to "
-                 f"your work. The report arrives as a message starting with `<from: {a.name} task: {h['task_id']}>`."})
+                 "your work. " + report_arrival(h, a.name, d / "reports" / f"{a.name}.md")})
 
 
 # ------------------------------------------------------------------------- end
@@ -845,8 +918,12 @@ def main():
     s.add_argument("--pane")
     s.add_argument("--resume")
     s.add_argument("--kind", default="claude", choices=["claude", "codex"])
-    s.add_argument("--return", dest="return_mode", default="prompt", choices=["prompt", "file"],
-                   help="file: the helper only writes the report file (no coordinator agent to prompt)")
+    s.add_argument("--return", dest="return_mode", default="prompt", choices=["prompt", "file", "message"],
+                   help="message: the helper writes the report file, then sends it with SendMessage (Claude only, needs "
+                        "--return-to); file: it only writes the report file (no coordinator agent to prompt); "
+                        "a resumed helper keeps its mode")
+    s.add_argument("--return-to", help="with --return message: the coordinator's session as \"name [ref]\", from the "
+                   "first line of ListAgents; with --resume: its new address")
     s.set_defaults(fn=cmd_helper_start)
     for name, fn in (("send", cmd_send), ("end", cmd_end)):
         s = sub.add_parser(name)

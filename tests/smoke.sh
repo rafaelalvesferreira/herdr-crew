@@ -67,6 +67,145 @@ shutil.rmtree(tmp, ignore_errors=True)
 print("offline checks passed")
 PY
 
+printf '\n== offline: report by SendMessage, against a stub herdr\n'
+python3 - "$CREW" <<'PY'
+import json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+crew_py = sys.argv[1]
+tmp = Path(tempfile.mkdtemp(prefix="crew-return-"))
+home, repo, bin_ = tmp / "home", tmp / "repo", tmp / "bin"
+for p in (home, repo, bin_):
+    p.mkdir()
+subprocess.run(["git", "init", "-q", str(repo)], check=True)
+# The stub keeps panes and agents in a JSON file and logs every call that changes something.
+(bin_ / "herdr").write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+a, root = sys.argv[1:], os.environ["STUB_DIR"]
+f = os.path.join(root, "state.json")
+s = json.load(open(f)) if os.path.exists(f) else {"panes": [{"pane_id": "w1:p1", "agent": "claude"}], "agents": []}
+def opt(name): return a[a.index(name) + 1]
+res = {}
+if a == ["--version"]:
+    print("herdr 0.9.5"); sys.exit()
+if a[:2] in (["pane", "split"], ["pane", "rename"], ["pane", "run"], ["agent", "start"], ["agent", "prompt"]):
+    open(os.path.join(root, "log"), "a").write(json.dumps(a) + "\n")
+if a[:2] == ["agent", "list"]: res = {"agents": s["agents"]}
+elif a[:2] == ["pane", "list"]: res = {"panes": s["panes"]}
+elif a[:2] == ["pane", "process-info"]: res = {"process_info": {"shell_pid": 1, "foreground_process_group_id": 1}}
+elif a[:2] == ["pane", "split"]:
+    p = {"pane_id": f"w1:p{len(s['panes']) + 1}"}; s["panes"].append(p); res = {"pane": p}
+elif a[:2] == ["agent", "start"]: s["agents"].append({"name": a[2], "pane_id": opt("--pane"), "agent_status": "idle"})
+elif a[:2] == ["agent", "get"]: res = {"agent": next(x for x in s["agents"] if x["name"] == a[2])}
+elif a[:2] == ["agent", "prompt"] and a[3] == "/exit": s["agents"] = [x for x in s["agents"] if x["name"] != a[2]]
+json.dump(s, open(f, "w"))
+print(json.dumps({"result": res}))
+''')
+(bin_ / "herdr").chmod(0o755)
+env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+env.update(HOME=str(home), PATH=f"{bin_}:{os.environ['PATH']}", STUB_DIR=str(tmp), HERDR_ENV="1",
+           HERDR_PANE_ID="w1:p1", HERDR_WORKSPACE_ID="w1")
+state = home / ".herdr-crew" / "proj" / "w1"
+
+# crew.py's sleeps give a real Herdr time to react; the stub needs none
+NO_SLEEP = ("import runpy, sys, time; time.sleep = lambda s: None; sys.argv = sys.argv[1:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')")
+def run(cmd, *args):
+    p = subprocess.run([sys.executable, "-c", NO_SLEEP, crew_py, cmd, "--project", "proj", *args],
+                       capture_output=True, text=True, env=env, cwd=repo)
+    assert p.stdout, p.stderr
+    return json.loads(p.stdout)
+def start(*args): return run("helper-start", "--role", "builder", "--task", "t", *args)
+def calls(): return [json.loads(l) for l in (tmp / "log").read_text().splitlines()] if (tmp / "log").exists() else []
+def table(): return json.loads((state / "helpers.json").read_text())
+def refused(d, error):
+    assert d["ok"] is False and d["error"] == error and d["hint"], (error, d)
+def fill(d):
+    f = Path(d["contract_file"]); s = f.read_text()
+    while "<FILL" in s:
+        i = s.index("<FILL"); s = s[:i] + "filled" + s[s.index(">", i) + 1:]
+    f.write_text(s)
+
+# refusals, before any pane is touched
+ADDR = "my session {x} [ab12]"
+refused(start("--return", "message"), "missing_return_to")
+refused(start("--return", "message", "--return-to", "  "), "missing_return_to")
+for bad in ("a\nb", "a\rb", "a\u2028b"):
+    refused(start("--return", "message", "--return-to", bad), "bad_return_to")
+refused(start("--return", "message", "--return-to", ADDR, "--kind", "codex"), "message_needs_claude")
+for mode in ([], ["--return", "prompt"], ["--return", "file"]):
+    refused(start(*mode, "--return-to", ADDR), "return_to_without_message")
+assert calls() == [] and not state.exists(), "a refusal touched something"
+
+# the generated block
+d = start("--return", "message", "--return-to", ADDR)
+assert d["ok"] and d["return"] == "message" and d["return_to"] == ADDR, d
+name, tag = d["name"], f"<from: {d['name']} task: {d['task_id']}>"
+text = Path(d["contract_file"]).read_text()
+block = text[text.index("\nRETURN:"):]
+order = [d["report_file"], tag, "select:SendMessage,ListAgents", f'"{ADDR}"', "Call SendMessage once",
+         "do not retry", f"print the line END-{name}"]
+at = [block.find(x) for x in order]
+assert -1 not in at and at == sorted(at), (at, block)
+assert "herdr agent prompt" not in block.replace("Do not run herdr agent prompt", ""), block
+
+# send: accepts the generated block, refuses an edited address, appends the block to a follow-up
+fill(d)
+contract = Path(d["contract_file"]); good = contract.read_text()
+contract.write_text(good.replace(ADDR, "someone else"))
+refused(run("send", "--name", name), "contract_altered")
+contract.write_text(good)
+s = run("send", "--name", name)
+assert s["ok"] and "cross-session-message" in s["next"] and d["report_file"] in s["next"], s
+assert run("send", "--name", name, "--message", "and now?")["ok"]
+sent = calls()[-1]
+assert sent[:3] == ["agent", "prompt", name] and sent[3].startswith("and now?\nRETURN:") and ADDR in sent[3], sent
+
+# resume: same address by default; --return-to rewrites it in the table and in the RETURN block only
+sid = d["session_id"]
+assert run("end", "--name", name)["ok"]
+r = run("helper-start", "--resume", sid)
+assert r["ok"] and r["return_to"] == ADDR and contract.read_text() == good, r
+assert run("end", "--name", name)["ok"]
+quoting = good.replace("TASK: filled", f'TASK: the address was "{ADDR}"')
+contract.write_text(quoting)
+NEW = r"new \1 name [cd34]"
+n = len(calls())
+refused(run("helper-start", "--resume", sid, "--return-to", "a\nb"), "bad_return_to")
+contract.write_text(good.replace(ADDR, "someone else"))
+refused(run("helper-start", "--resume", sid, "--return-to", NEW), "contract_altered")
+assert len(calls()) == n, "a refused resume touched a pane"
+contract.write_text(quoting)
+r = run("helper-start", "--resume", sid, "--return-to", NEW)
+assert r["ok"] and r["return_to"] == NEW and r["task_id"] == d["task_id"], r
+assert table()[name]["return_to"] == NEW
+i = quoting.index("\nRETURN:")
+assert contract.read_text() == quoting[:i] + quoting[i:].replace(ADDR, NEW)
+assert run("send", "--name", name, "--message", "again")["ok"]
+assert NEW in calls()[-1][3] and ADDR not in calls()[-1][3]
+
+# the other modes are unchanged, and an entry written before return_to existed still works
+p = start()
+assert p["return"] == "w1:p1" and 'herdr agent prompt w1:p1 "<from: ' in Path(p["contract_file"]).read_text(), p
+f = start("--return", "file")
+assert f["return"] == "file", f
+fill(p); fill(f)
+t = table()
+for x in (p, f):
+    t[x["name"]].pop("return_to", None)
+(state / "helpers.json").write_text(json.dumps(t))
+s = run("send", "--name", p["name"])
+assert s["ok"] and "arrives as a message starting with" in s["next"], s
+s = run("send", "--name", f["name"])
+assert s["ok"] and "arrives as a message" not in s["next"] and f["report_file"] in s["next"], s
+assert run("end", "--name", p["name"])["ok"]
+n = len(calls())
+refused(run("helper-start", "--resume", p["session_id"], "--return-to", ADDR), "return_to_without_message")
+assert len(calls()) == n
+assert run("helper-start", "--resume", p["session_id"])["ok"]
+shutil.rmtree(tmp, ignore_errors=True)
+print("report channel checks passed")
+PY
+
 [ "${HERDR_ENV:-}" = 1 ] || { echo "SKIP: not inside Herdr (HERDR_ENV != 1)"; exit 0; }
 PROJECT="crew-smoke-$$"
 REPO="${CREW_SMOKE_REPO:-$HOME/.herdr-crew-smoke-repo}"
